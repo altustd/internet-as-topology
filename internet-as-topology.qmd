@@ -1,0 +1,435 @@
+---
+title: "The Handoff Behind Your Click"
+subtitle: "Hidden Maps · Episode 4 — Who Carries the Internet"
+author: "Troy Altus"
+date: "June 2026"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    fig-align: center
+    self-contained: true
+  pdf:
+    documentclass: article
+    classoption: [letterpaper, 11pt]
+    geometry:
+      - top=1in
+      - bottom=1in
+      - left=1.25in
+      - right=1in
+    number-sections: true
+    colorlinks: true
+    toc: true
+    pdf-engine: latexmk
+    pdf-engine-opts:
+      - -lualatex
+bibliography: references.bib
+execute:
+  warning: false
+  message: false
+  echo: false
+jupyter: internet-as-topology
+---
+
+```{python}
+#| label: setup
+#| include: false
+
+import bz2
+import pickle
+from collections import Counter
+from pathlib import Path
+
+import networkx as nx
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from scipy import stats
+
+AS_NAMES = {
+    174: "Cogent",
+    701: "Verizon (UUNET)",
+    1299: "Arelion",
+    2914: "NTT",
+    3356: "Lumen",
+    6939: "Hurricane Electric",
+    7018: "AT&T",
+    8075: "Microsoft",
+    9002: "RETN",
+    13335: "Cloudflare",
+    15169: "Google",
+    16509: "Amazon",
+    20940: "Akamai",
+    32934: "Meta",
+    6762: "Telecom Italia",
+}
+
+def as_label(n):
+    name = AS_NAMES.get(int(n))
+    return f"AS{int(n)} ({name})" if name else f"AS{int(n)}"
+
+CACHE = Path("data/processed/as_graph.pkl")
+RAW   = Path("data/raw/20250601.as-rel2.txt.bz2")
+
+if CACHE.exists():
+    with open(CACHE, "rb") as f:
+        data = pickle.load(f)
+    G_lcc = data["G_lcc"]
+    n_raw_edges = data["n_raw_edges"]
+else:
+    G = nx.Graph()
+    n_raw_edges = 0
+    with bz2.open(RAW, "rt") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            parts = line.strip().split("|")
+            if len(parts) < 3:
+                continue
+            u, v = int(parts[0]), int(parts[1])
+            if u != v:
+                G.add_edge(u, v)
+                n_raw_edges += 1
+    lcc = max(nx.connected_components(G), key=len)
+    G_lcc = G.subgraph(lcc).copy()
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CACHE, "wb") as f:
+        pickle.dump({"G_lcc": G_lcc, "n_raw_edges": n_raw_edges}, f)
+
+N       = G_lcc.number_of_nodes()
+M       = G_lcc.number_of_edges()
+degrees = np.array([d for _, d in G_lcc.degree()])
+avg_k   = float(degrees.mean())
+max_k   = int(degrees.max())
+density = nx.density(G_lcc)
+
+deg_counter = Counter(degrees.tolist())
+k_unique    = np.array(sorted(deg_counter.keys()))
+ccdf_k      = k_unique[k_unique > 0]
+ccdf_p      = np.array([
+    sum(deg_counter[kk] for kk in deg_counter if kk >= k) / N
+    for k in ccdf_k
+])
+mask = (ccdf_p > 0) & (ccdf_k > 0)
+slope, intercept, r_val, _, _ = stats.linregress(
+    np.log(ccdf_k[mask]), np.log(ccdf_p[mask])
+)
+gamma_hat = float(1 - slope)
+r2        = float(r_val ** 2)
+```
+
+```{python}
+#| label: compute-slow
+#| include: false
+
+C = float(nx.average_clustering(G_lcc))
+
+rng = np.random.default_rng(42)
+sample_n = min(300, N)
+sample_nodes = rng.choice(list(G_lcc.nodes()), size=sample_n, replace=False)
+path_lengths = []
+for src in sample_nodes:
+    lengths = nx.single_source_shortest_path_length(G_lcc, src)
+    path_lengths.extend(lengths.values())
+L = float(np.mean(path_lengths))
+
+C_rand = avg_k / N
+L_rand = float(np.log(N) / np.log(avg_k))
+sigma  = float((C / C_rand) / (L / L_rand))
+
+# Sampled betweenness — full graph is too large for exact computation
+betweenness = nx.betweenness_centrality(G_lcc, k=min(800, N), normalized=True, seed=42)
+bc_series   = pd.Series(betweenness).sort_values(ascending=False)
+top_bc_15   = bc_series.head(15)
+
+bc_df = pd.DataFrame({
+    "asn":         top_bc_15.index.astype(int),
+    "label":       [as_label(n) for n in top_bc_15.index],
+    "betweenness": top_bc_15.values,
+    "degree":      [G_lcc.degree(n) for n in top_bc_15.index],
+}).reset_index(drop=True)
+
+# Community structure (Louvain)
+communities = list(nx.community.louvain_communities(G_lcc, seed=42))
+comm_sizes  = sorted([len(c) for c in communities], reverse=True)
+n_communities = len(communities)
+modularity = float(nx.community.modularity(G_lcc, communities))
+
+sw_table = pd.DataFrame({
+    "Metric":       ["Avg. clustering C", "Avg. path length L (sampled)", "Small-world index"],
+    "Observed":     [f"{C:.4f}", f"{L:.2f}", f"{sigma:.1f}"],
+    "Random graph": [f"{C_rand:.6f}", f"{L_rand:.2f}", "—"],
+    "Plain English": [
+        "Neighbors of a network tend to connect to each other",
+        "Few handoffs cross the internet on average",
+        "Much more clustered than random, still short paths",
+    ],
+})
+```
+
+```{python}
+#| label: compute-robustness
+#| include: false
+
+def robustness_curve(G, order, n_steps, step=1):
+    H, N0 = G.copy(), G.number_of_nodes()
+    s, removed = [1.0], 0
+    for node in order:
+        if node not in H:
+            continue
+        H.remove_node(node)
+        removed += 1
+        if removed % step != 0 and removed < n_steps:
+            continue
+        s.append(0.0 if H.number_of_nodes() == 0 else
+                  max(len(c) for c in nx.connected_components(H)) / N0)
+        if removed >= n_steps:
+            break
+    return np.array(s)
+
+n_steps = min(600, N - 1)
+step    = max(1, n_steps // 150)
+
+targeted_order = sorted(G_lcc.nodes(), key=betweenness.get, reverse=True)
+rng            = np.random.default_rng(42)
+random_order   = rng.permutation(list(G_lcc.nodes())).tolist()
+
+targeted_S = robustness_curve(G_lcc, targeted_order, n_steps, step=step)
+random_S   = robustness_curve(G_lcc, random_order,   n_steps, step=step)
+f_vals     = np.linspace(0, n_steps / N, len(targeted_S))
+
+idx_50 = int(np.argmax(targeted_S < 0.5)) if np.any(targeted_S < 0.5) else len(targeted_S) - 1
+f_collapse_50 = float(f_vals[idx_50]) if idx_50 > 0 else float(f_vals[-1])
+```
+
+## A note before the numbers
+
+**New to this series?** Read [Hidden Maps](https://altustd.github.io/network-analysis-intro/) first. It explains the whole toolkit in plain language — dots, lines, hubs, chokepoints, and the difference between random bad luck and hitting the right failure point.
+
+**This episode** is the same story applied to the internet — not websites and apps, but the independent networks underneath them.
+
+---
+
+## Abstract
+
+When a webpage loads, your data is handed from network to network — your home ISP, a regional carrier, a global backbone, a cloud provider — each step governed by business contracts you never see. This study maps that hidden layer using the June 2026 CAIDA AS-relationships snapshot [@caida2025asrel]: `{python} f"{N:,}"` Autonomous Systems and `{python} f"{M:,}"` routing links in the largest connected component. The internet's control plane is a classic heavy-tailed network — a few ASes hold enormous connection counts, and betweenness concentrates on transit providers that bridge communities. Under random AS withdrawal the map stays connected surprisingly long; under targeted removal of high-betweenness nodes, the largest component collapses after roughly `{python} f"{f_collapse_50:.1%}"` of nodes are gone. The same robust-yet-fragile pattern found in flights, power lines, and city streets appears here at planetary scale.
+
+## Introduction: You Never See This Map
+
+You notice the internet when it fails: a Cloudflare outage turns half the web gray, a submarine cable cut slows a continent, a peering dispute between two carriers adds latency you cannot diagnose. What you rarely see is the map those failures trace.
+
+That map is not geographic. It is contractual. The internet is stitched together from roughly `{python} f"{N:,}"` **Autonomous Systems** — independent routing domains run by ISPs, universities, governments, and hyperscale cloud companies. Each AS announces: *I know how to reach these addresses. Send me traffic, and I will forward it according to my contracts with my neighbors.*
+
+An Autonomous System is not a company exactly, and not a physical cable. It is a unit of routing policy — a numbered participant in the global Border Gateway Protocol (BGP) conversation. When you click a link, packets hop across AS boundaries the way flights connect through hub airports. The difference is that nobody designed this graph from above. It grew from peering handshakes, customer contracts, and decades of commercial negotiation [@luckie2013asrank].
+
+This is **Episode 4** of the Hidden Maps series:
+
+| Episode | System | What breaks in real life |
+|---------|--------|--------------------------|
+| [Primer](https://altustd.github.io/network-analysis-intro/) | The toolkit | — |
+| [1 · Flights](https://altustd.github.io/airport-network-analysis/airport-network-analysis.html) | US airports | Delays that ripple nationwide |
+| [2 · The Grid](https://altustd.github.io/us-power-grid-network/us-power-grid-network.html) | Transmission lines | Blackouts from one failed path |
+| [3 · The Streets](https://altustd.github.io/road-network-resilience/road-network-resilience.html) | Pittsburgh roads | One closed bridge, everyone's late |
+| **4 · The Internet** | AS routing | Outages, cables, peering fights |
+
+Three questions, same as every episode:
+
+1. **Shape:** Is connection count wildly unequal — a few giants, a long tail of small networks?
+2. **Chokepoints:** Which ASes sit on the most through-paths, regardless of brand fame?
+3. **Breakage:** Random outages vs. deliberate removal of the most central ASes — how fast does the map split?
+
+## Data: The CAIDA AS Graph
+
+The analysis uses CAIDA's **AS-relationships serial-2** dataset for 1 June 2025 [@caida2025asrel] — a monthly snapshot inferred from public BGP routing tables collected worldwide. Each line records a business relationship between two AS numbers:
+
+- **Peer–peer (0):** two networks of comparable size exchange traffic as equals
+- **Customer–provider (-1):** one network pays another to carry its traffic
+
+For structural analysis, we treat the graph as **undirected**: if two ASes route traffic between them, they are connected. The raw file contains `{python} f"{n_raw_edges:,}"` relationship records; after building a simple graph and keeping the **largest connected component**, we analyze `{python} f"{N:,}"` ASes linked by `{python} f"{M:,}"` edges.
+
+```{python}
+#| label: tbl-stats
+#| tbl-cap: "Internet AS graph statistics (June 2025 CAIDA snapshot, largest component)."
+
+pd.DataFrame({
+    "Statistic": [
+        "Autonomous Systems (nodes)",
+        "Routing relationships (edges)",
+        "Mean connections per AS",
+        "Maximum connections",
+        "Graph density",
+        "Detected communities (Louvain)",
+        "Largest community size",
+    ],
+    "Value": [
+        f"{N:,}",
+        f"{M:,}",
+        f"{avg_k:.2f}",
+        f"{max_k:,}",
+        f"{density:.6f}",
+        f"{n_communities:,}",
+        f"{comm_sizes[0]:,}",
+    ],
+}).style.hide(axis="index")
+```
+
+**Plain English:** Most ASes are small — a university, a regional ISP, a corporate network. A tiny fraction are enormous transit carriers that connect thousands of neighbors. The internet is not a flat mesh. It is a hierarchy wearing a mesh costume.
+
+## Methods (without the math wall)
+
+Every Hidden Maps episode uses the same four ideas. Here is what they mean for the internet:
+
+| Idea | Internet translation |
+|------|---------------------|
+| **Hub** (many connections) | A transit provider or hyperscaler with thousands of BGP neighbors |
+| **Chokepoint** (high betweenness) | An AS on a large share of shortest paths — often a backbone, not a household name |
+| **Small-world** | Regional clusters exist, but most ASes are only a few hops from most others |
+| **Random vs. targeted failure** | Random: small ISPs vanish. Targeted: backbone ASes removed in order of centrality |
+
+Betweenness is **sampled** (800 random source nodes) because the full graph has tens of thousands of nodes — exact computation would take hours. Community detection uses the **Louvain** algorithm: it finds clusters of ASes that route heavily among themselves, then reveals which ASes bridge those clusters.
+
+## Results
+
+### Unequal connections (the hub story)
+
+```{python}
+#| label: fig-degree
+#| fig-cap: "How unequal is the internet? This chart shows the fraction of ASes that have at least k connections. The straight-line tail on log scales means a few giants dominate — classic heavy-tailed structure."
+
+k_fit = np.logspace(np.log10(float(ccdf_k[1])), np.log10(float(ccdf_k.max())), 80)
+p_fit = np.exp(intercept) * k_fit ** slope
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=ccdf_k, y=ccdf_p, mode="markers",
+    marker=dict(color="#185FA5", size=6), name="Internet ASes"))
+fig.add_trace(go.Scatter(x=k_fit, y=p_fit, mode="lines",
+    line=dict(dash="dash", color="#D85A30"),
+    name=f"Heavy-tail fit (index {gamma_hat:.1f})"))
+fig.update_layout(
+    xaxis=dict(type="log", title="Connections per AS"),
+    yaxis=dict(type="log", title="Fraction of ASes with at least this many"),
+    template="plotly_white", height=420,
+)
+fig.show()
+```
+
+The maximum-degree AS in this snapshot has `{python} f"{max_k:,}"` neighbors. The mean is `{python} f"{avg_k:.1f}"`. That gap — average two connections, maximum in the thousands — is the internet's hub story in one sentence.
+
+Unlike the power grid (engineered, truncated tails), the AS graph looks closer to the **preferential attachment** world: networks that grow big attract more connections because they are already big [@albert2000error]. This is why episodes 1 and 4 feel similar, while episode 2 (the grid) does not.
+
+### Small-world structure
+
+```{python}
+#| label: tbl-smallworld
+#| tbl-cap: "Small-world comparison. The 'random graph' row is a hypothetical internet where every AS connected to the same average number of neighbors but with no structure."
+
+sw_table.style.hide(axis="index")
+```
+
+The clustering coefficient is tiny in absolute terms — the internet is sparse — but **enormous relative to a random graph** with the same size and average degree. Translation: AS neighborhoods are not random wiring. Regional clusters (countries, hosting enclaves, academic networks) connect densely among themselves, while a backbone layer keeps global path lengths short [@watts1998collective].
+
+### Who sits on the chokepoints?
+
+```{python}
+#| label: fig-betweenness
+#| fig-cap: "Top 15 ASes by sampled betweenness centrality. These are structural bottlenecks — not necessarily the brands on your bill."
+
+fig_bc = go.Figure(go.Bar(
+    x=bc_df["betweenness"],
+    y=bc_df["label"],
+    orientation="h",
+    marker_color="#0F6E56",
+))
+fig_bc.update_layout(
+    yaxis=dict(autorange="reversed"),
+    xaxis_title="Betweenness (sampled, normalized)",
+    template="plotly_white", height=520, margin=dict(l=200),
+)
+fig_bc.show()
+```
+
+**How to read this chart:** Brand fame and structural importance diverge. Google, Amazon, and Cloudflare are famous; transit carriers like Cogent, Lumen, NTT, and Hurricane Electric are the plumbing. When news reports say "a backbone provider had an outage," these are the categories of players involved.
+
+High betweenness does not mean evil or incompetent. It means **load-bearing under shortest-path routing** — the same compliment and curse that hub airports carry.
+
+### Communities: neighborhoods of the internet
+
+```{python}
+#| label: fig-communities
+#| fig-cap: "Distribution of community sizes detected by Louvain clustering. A few large neighborhoods contain many ASes; most communities are small."
+
+fig_comm = go.Figure(go.Histogram(
+    x=comm_sizes, nbinsx=40,
+    marker_color="#534AB7",
+))
+fig_comm.update_layout(
+    xaxis_title="ASes per community",
+    yaxis_title="Number of communities",
+    template="plotly_white", height=380,
+    title=f"{n_communities:,} communities detected (modularity = {modularity:.2f})",
+)
+fig_comm.show()
+```
+
+Louvain finds `{python} f"{n_communities:,}"` communities — routing neighborhoods that talk to themselves more than to outsiders. The largest contains `{python} f"{comm_sizes[0]:,}"` ASes. The internet is not one blob; it is continents of cooperation stitched by bridge ASes. Peering disputes hurt when they sever those bridges.
+
+### Robustness: random outages vs. hitting the backbones
+
+```{python}
+#| label: fig-robustness
+#| fig-cap: "The series signature chart. Random AS removal (blue) vs. targeted removal of high-betweenness ASes (orange). The gap is the whole lesson."
+
+fig_rob = go.Figure()
+fig_rob.add_trace(go.Scatter(x=f_vals, y=random_S, name="Random AS outages",
+    line=dict(color="#185FA5", width=2.5)))
+fig_rob.add_trace(go.Scatter(x=f_vals, y=targeted_S,
+    name="Targeted (remove chokepoints first)",
+    line=dict(color="#D85A30", width=2.5), fill="tozeroy",
+    fillcolor="rgba(216,90,48,0.08)"))
+if idx_50 > 0:
+    fig_rob.add_vline(x=f_collapse_50, line_dash="dot",
+        annotation_text=f"  50% fragmentation at {f_collapse_50:.1%}")
+fig_rob.update_layout(
+    xaxis=dict(title="Fraction of ASes removed", tickformat=".0%"),
+    yaxis=dict(title="Largest connected piece (fraction of original)", range=[0, 1.05]),
+    template="plotly_white", height=460,
+)
+fig_rob.show()
+```
+
+This is the pattern across all four episodes:
+
+- **Random failures** (small ISPs going offline, scattered outages) shrink the map slowly.
+- **Targeted removal** of chokepoint ASes fractures global reachability fast.
+
+The internet is **robust to ordinary noise, fragile to structural strikes** — not because it is poorly designed, but because shortest-path routing concentrates traffic on a subset of transit ASes. That concentration is efficient on good days and memorable on bad ones.
+
+## Discussion: What this does and does not claim
+
+**This map is a contract graph, not a traffic graph.** Two ASes may be connected by BGP policy but carry little data between them. A weighted analysis using traffic matrices would sharpen operational conclusions. CAIDA's relationships file is the standard structural starting point precisely because traffic data is proprietary.
+
+**BGP is not physics.** Routing policy, filtering, and business disputes mean shortest paths in this graph are approximations of real packet paths. They are good approximations for structural questions — who *could* carry traffic — which is what robustness curves measure.
+
+**Sampling matters.** Betweenness values here are estimates. Rank order of the top transit ASes is stable; precise numeric rankings below the top tier should be read as directional, not definitive.
+
+**For non-engineers, the takeaway is simple:** The internet looks decentralized because no single company owns it. Topologically, it is highly centralized — a small set of ASes holds the map together. That is not a conspiracy; it is the economics of transit.
+
+## Conclusion
+
+Episode 4 completes the arc from sky to grid to street to protocol. The vocabulary never changed:
+
+- Dots and lines
+- Hubs and chokepoints
+- Random bad luck vs. the right failure
+- Maps you never see until they break
+
+The flight delay, the blackout, the detour, and the Cloudflare page were never separate stories. They were one story told by different graphs.
+
+**Next in Hidden Maps:** biological and citation networks — connectomes, food webs, and the patent graphs that document how ideas borrow from ideas.
+
+---
+
+*Part of the [Hidden Maps](https://altustd.github.io/network-analysis-intro/) series · Troy Altus · June 2026*

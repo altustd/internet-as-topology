@@ -1,0 +1,10 @@
+.env
+*.pkl
+.quarto/
+docs/.quarto/
+__pycache__/
+**/*.quarto_ipynb
+*.fdb_latexmk
+data/raw/*.bz2
+.tmp/
+/.quarto/
